@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper
+        PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+
+<mapper namespace="top.surqing.seckill.mapper.SeckillGoodsMapper">
+
+    <select id="selectById" resultType="SeckillGoodsDO">
+        select
+            id,
+            activity_id,
+            product_id,
+            seckill_price,
+            seckill_stock,
+            available_stock,
+            limit_per_user,
+            goods_status,
+            version,
+            start_time,
+            end_time,
+            create_time,
+            update_time
+        from seckill_goods
+        where id = #{id}
+    </select>
+
+    <select id="selectDetailById" resultType="SeckillGoodsDetailVO">
+        select
+            sg.id as seckillGoodsId,
+            sg.activity_id as activityId,
+            sg.product_id as productId,
+            p.product_name as productName,
+            p.product_title as productTitle,
+            p.cover_image as coverImage,
+            p.original_price as originalPrice,
+            sg.seckill_price as seckillPrice,
+            sg.seckill_stock as seckillStock,
+            sg.available_stock as availableStock,
+            sg.limit_per_user as limitPerUser,
+            a.activity_name as activityName,
+            a.activity_desc as activityDesc,
+            sg.start_time as startTime,
+            sg.end_time as endTime,
+            sg.goods_status as goodsStatus,
+            a.activity_status as activityStatus,
+            p.product_status as productStatus
+        from seckill_goods sg
+                 join product p on sg.product_id = p.id
+                 join seckill_activity a on sg.activity_id = a.id
+        where sg.id = #{id}
+    </select>
+
+    <update id="deductStock">
+        update seckill_goods
+        set available_stock = available_stock - #{purchaseQuantity},
+            version = version + 1
+        where id = #{id}
+          and available_stock >= #{purchaseQuantity}
+    </update>
+
+    <select id="selectAvailableStockById" resultType="java.lang.Integer">
+        select available_stock
+        from seckill_goods
+        where id = #{id}
+    </select>
+
+
+</mapper>

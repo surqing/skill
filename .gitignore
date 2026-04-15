@@ -1,0 +1,66 @@
+HELP.md
+
+### OS generated files ###
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+### Logs and runtime dumps ###
+logs/
+*.log
+*.log.*
+hs_err_pid*
+replay_pid*
+.attach_pid*
+
+### Temporary files ###
+*.tmp
+*.temp
+*.swp
+*.swo
+*~
+
+### Maven / build output ###
+target/
+.mvn/wrapper/maven-wrapper.jar
+!**/src/main/**/target/
+!**/src/test/**/target/
+
+### STS ###
+.apt_generated
+.classpath
+.factorypath
+.project
+.settings
+.springBeans
+.sts4-cache
+
+### IntelliJ IDEA ###
+.idea
+*.iws
+*.iml
+*.ipr
+
+### NetBeans ###
+/nbproject/private/
+/nbbuild/
+/dist/
+/nbdist/
+/.nb-gradle/
+build/
+!**/src/main/**/build/
+!**/src/test/**/build/
+
+### Python ###
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+### VS Code ###
+.vscode/
+
+### Configure ###
+application-local.yaml

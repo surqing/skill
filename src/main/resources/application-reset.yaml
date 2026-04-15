@@ -1,0 +1,21 @@
+spring:
+  docker:
+    compose:
+      enabled: true
+      lifecycle-management: start-only
+      readiness:
+        timeout: 2m
+
+  sql:
+    init:
+      mode: always
+      platform: mysql
+
+management:
+  endpoint:
+    health:
+      show-details: always
+
+logging:
+  level:
+    top.surqing.seckill: debug
