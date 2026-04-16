@@ -8,4 +8,6 @@ public interface SeckillOrderMapper {
 	int insert(SeckillOrderDO orderDO);
 
 	SeckillOrderDO selectById(@Param("id") Long id);
+
+	SeckillOrderDO selectByOrderNo(@Param("orderNo") String orderNo);
 }

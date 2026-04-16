@@ -28,7 +28,7 @@ INSERT INTO `seckill_goods`
 VALUES
     (
         3001, 2001, 1001,
-        4999.00, 100, 100,
+        4999.00, 1000, 1000,
         1, 2, 0,
         DATE_SUB(NOW(), INTERVAL 10 MINUTE),
         DATE_ADD(NOW(), INTERVAL 2 HOUR)

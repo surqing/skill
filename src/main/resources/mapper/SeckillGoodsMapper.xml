@@ -50,6 +50,13 @@
         where sg.id = #{id}
     </select>
 
+    <select id="selectExistingSeckillGoodsIds" resultType="java.lang.Long">
+        select sg.id
+        from seckill_goods sg
+                 join product p on sg.product_id = p.id
+                 join seckill_activity a on sg.activity_id = a.id
+    </select>
+
     <update id="deductStock">
         update seckill_goods
         set available_stock = available_stock - #{purchaseQuantity},

@@ -46,4 +46,10 @@
           and record_status = 1
     </update>
 
+    <update id="updateStatus">
+        update user_seckill_record
+        set record_status = #{recordStatus}
+        where id = #{recordId}
+    </update>
+
 </mapper>

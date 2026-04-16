@@ -5,6 +5,18 @@ spring:
   profiles:
     active: reset
 
+  rabbitmq:
+    publisher-confirm-type: correlated
+    publisher-returns: true
+    template:
+      mandatory: true
+    listener:
+      simple:
+        acknowledge-mode: manual
+        prefetch: 50
+        concurrency: 2
+        max-concurrency: 8
+
 server:
   port: 8080
 

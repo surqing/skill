@@ -35,6 +35,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.ThreadLocalRandom;
 
 @Service
 public class RedisSeckillPurchaseService {
@@ -43,6 +44,10 @@ public class RedisSeckillPurchaseService {
 
     private static final String KEY_PREFIX = "seckill:v2:goods:";
     private static final String ALL_KEYS_PATTERN = KEY_PREFIX + "*";
+    private static final String VALID_IDS_KEY = KEY_PREFIX + "valid-ids";
+    private static final String VALID_IDS_LOADED_KEY = KEY_PREFIX + "valid-ids:loaded";
+    private static final String VALID_IDS_LOAD_LOCK_KEY = KEY_PREFIX + "valid-ids:load-lock";
+    private static final String VALID_IDS_SENTINEL = "__loaded__";
     private static final String OK = "OK";
     private static final String DUPLICATE_SUCCESS = "DUPLICATE_SUCCESS";
     private static final String REQUEST_DUPLICATED = "REQUEST_DUPLICATED";
@@ -51,6 +56,9 @@ public class RedisSeckillPurchaseService {
     private static final Duration EMPTY_GOODS_TTL = Duration.ofSeconds(30);
     private static final Duration LOAD_LOCK_TTL = Duration.ofSeconds(3);
     private static final Duration LOAD_LOCK_WAIT = Duration.ofMillis(50);
+    private static final Duration VALID_IDS_TTL = Duration.ofMinutes(5);
+    private static final Duration VALID_IDS_EMPTY_TTL = Duration.ofSeconds(30);
+    private static final Duration VALID_IDS_LOAD_LOCK_TTL = Duration.ofSeconds(5);
 
     private static final DefaultRedisScript<String> PURCHASE_SCRIPT = new DefaultRedisScript<>("""
             local infoKey = KEYS[1]
@@ -203,6 +211,7 @@ public class RedisSeckillPurchaseService {
     }
 
     public SeckillGoodsDetailVO warmUp(Long id) {
+        validateGoodsId(id);
         SeckillGoodsDetailVO goodsDetailVO = seckillGoodsMapper.selectDetailById(id);
         if (goodsDetailVO == null) {
             throw new BizException(ResultCode.GOODS_NOT_FOUND, HttpStatus.NOT_FOUND);
@@ -217,6 +226,10 @@ public class RedisSeckillPurchaseService {
         // 校验请求体参数合法性
         validatePurchaseRequest(requestDTO);
 
+        validateGoodsId(id);
+        validatePurchaseRequest(requestDTO);
+        // 校验是否为合法 ID，避免缓存穿透
+        ensureValidGoodsId(id);
 
         CachedGoods cachedGoods = getCachedGoods(id);
         PreDeductResult preDeductResult = preDeductInRedis(cachedGoods, requestDTO);
@@ -236,6 +249,7 @@ public class RedisSeckillPurchaseService {
             throw toBizException(preDeductResult.status());
         }
 
+        // 此时预扣已经成功，但是后续 MySQL 事务执行可能失败，需要注册 Redis 回滚
         AtomicBoolean releaseReservationOnRollback = registerRedisRollbackRelease(
                 cachedGoods.stockKey(),
                 cachedGoods.userKey(requestDTO.getUserId()),
@@ -244,11 +258,13 @@ public class RedisSeckillPurchaseService {
 
         UserSeckillRecordDO userSeckillRecord = buildPendingRecord(cachedGoods, requestDTO);
         try {
+            // 落库用户抢购记录
             int insertRecord = userSeckillRecordMapper.insertPendingRecord(userSeckillRecord);
             if (insertRecord != 1) {
                 throw new BizException(ResultCode.USER_RECORD_CREATE_FAILED, HttpStatus.INTERNAL_SERVER_ERROR);
             }
         } catch (DuplicateKeyException ex) {
+            // 用户已经抢购过了，手动回滚 Redis 并设置事务执行失败不再自动回滚 Redis
             releaseReservationOnRollback.set(false);
             releaseRedisReservation(
                     cachedGoods.stockKey(),
@@ -262,8 +278,10 @@ public class RedisSeckillPurchaseService {
             throw new BizException(ResultCode.USER_RECORD_CREATE_FAILED, HttpStatus.INTERNAL_SERVER_ERROR);
         }
 
+        // 数据库库存落库
         int deductRows = seckillGoodsMapper.deductStock(cachedGoods.seckillGoodsId(), requestDTO.getPurchaseQuantity());
         if (deductRows != 1) {
+            // DB 减扣库存，失败说明没有库存，清空 Redis 库存
             releaseReservationOnRollback.set(false);
             clearRedisReservationAndMarkStockEmpty(cachedGoods, requestDTO);
             throw new BizException(ResultCode.STOCK_NOT_ENOUGH, HttpStatus.OK);
@@ -320,6 +338,7 @@ public class RedisSeckillPurchaseService {
                     String.valueOf(goodsDetailVO.getAvailableStock()),
                     ttl);
             stringRedisTemplate.expire(cachedGoods.infoKey(), ttl);
+            addValidGoodsId(goodsDetailVO.getSeckillGoodsId());
         } catch (RuntimeException ex) {
             log.error("Failed to warm up v2 Redis goods cache: {}", goodsDetailVO.getSeckillGoodsId(), ex);
             throw new BizException(ResultCode.CACHE_WARM_UP_FAILED, HttpStatus.INTERNAL_SERVER_ERROR);
@@ -330,10 +349,115 @@ public class RedisSeckillPurchaseService {
         String infoKey = buildInfoKey(id);
         try {
             stringRedisTemplate.opsForHash().put(infoKey, "empty", "1");
-            stringRedisTemplate.expire(infoKey, EMPTY_GOODS_TTL);
+            stringRedisTemplate.expire(infoKey, withJitter(EMPTY_GOODS_TTL, 10));
             stringRedisTemplate.delete(buildStockKey(id));
+            removeValidGoodsId(id);
         } catch (RuntimeException ex) {
             log.warn("Failed to cache empty v2 Redis goods marker: {}", id, ex);
+        }
+    }
+
+    private void ensureValidGoodsId(Long id) {
+        ensureValidIdsLoaded();
+
+        Boolean valid;
+        try {
+            valid = stringRedisTemplate.opsForSet().isMember(VALID_IDS_KEY, String.valueOf(id));
+        } catch (RuntimeException ex) {
+            log.error("Failed to check v2 valid goods id set: {}", id, ex);
+            throw new BizException(ResultCode.CONFIGURATION_ERROR, HttpStatus.INTERNAL_SERVER_ERROR);
+        }
+
+        if (!Boolean.TRUE.equals(valid)) {
+            throw new BizException(ResultCode.GOODS_NOT_FOUND, HttpStatus.NOT_FOUND);
+        }
+    }
+
+    private void ensureValidIdsLoaded() {
+        if (isValidIdsLoaded()) {
+            return;
+        }
+
+        loadValidIdsWithLock();
+    }
+
+    private boolean isValidIdsLoaded() {
+        try {
+            return Boolean.TRUE.equals(stringRedisTemplate.hasKey(VALID_IDS_LOADED_KEY))
+                    && Boolean.TRUE.equals(stringRedisTemplate.hasKey(VALID_IDS_KEY));
+        } catch (RuntimeException ex) {
+            log.error("Failed to check v2 valid goods id cache", ex);
+            throw new BizException(ResultCode.CONFIGURATION_ERROR, HttpStatus.INTERNAL_SERVER_ERROR);
+        }
+    }
+
+    private void loadValidIdsWithLock() {
+        String lockValue = UUID.randomUUID().toString();
+        boolean locked = tryAcquireGenericLock(VALID_IDS_LOAD_LOCK_KEY, lockValue, VALID_IDS_LOAD_LOCK_TTL);
+
+        if (locked) {
+            try {
+                if (!isValidIdsLoaded()) {
+                    loadValidIdsFromDb();
+                }
+                return;
+            } finally {
+                releaseLoadLock(VALID_IDS_LOAD_LOCK_KEY, lockValue);
+            }
+        }
+
+        for (int i = 0; i < 10; i++) {
+            sleepQuietly(LOAD_LOCK_WAIT);
+            if (isValidIdsLoaded()) {
+                return;
+            }
+        }
+
+        loadValidIdsFromDb();
+    }
+
+    private void loadValidIdsFromDb() {
+        List<Long> validIds = seckillGoodsMapper.selectExistingSeckillGoodsIds();
+        Duration ttl = validIds.isEmpty()
+                ? withJitter(VALID_IDS_EMPTY_TTL, 10)
+                : withJitter(VALID_IDS_TTL, 30);
+
+        try {
+            stringRedisTemplate.delete(VALID_IDS_KEY);
+            stringRedisTemplate.opsForSet().add(VALID_IDS_KEY, buildValidIdMembers(validIds));
+            stringRedisTemplate.expire(VALID_IDS_KEY, ttl);
+            stringRedisTemplate.opsForValue().set(VALID_IDS_LOADED_KEY, "1", ttl);
+        } catch (RuntimeException ex) {
+            log.error("Failed to load v2 valid goods id cache", ex);
+            throw new BizException(ResultCode.CONFIGURATION_ERROR, HttpStatus.INTERNAL_SERVER_ERROR);
+        }
+    }
+
+    private String[] buildValidIdMembers(List<Long> validIds) {
+        String[] members = new String[validIds.size() + 1];
+        members[0] = VALID_IDS_SENTINEL;
+        for (int i = 0; i < validIds.size(); i++) {
+            members[i + 1] = String.valueOf(validIds.get(i));
+        }
+        return members;
+    }
+
+    private void addValidGoodsId(Long id) {
+        Duration ttl = withJitter(VALID_IDS_TTL, 30);
+        try {
+            stringRedisTemplate.opsForSet().add(VALID_IDS_KEY, VALID_IDS_SENTINEL, String.valueOf(id));
+            stringRedisTemplate.expire(VALID_IDS_KEY, ttl);
+            stringRedisTemplate.opsForValue().set(VALID_IDS_LOADED_KEY, "1", ttl);
+        } catch (RuntimeException ex) {
+            log.warn("Failed to add v2 valid goods id cache: {}", id, ex);
+        }
+    }
+
+    private void removeValidGoodsId(Long id) {
+        try {
+            stringRedisTemplate.opsForSet().remove(VALID_IDS_KEY, String.valueOf(id));
+        } catch (RuntimeException ex) {
+            log.warn("Failed to remove v2 valid goods id cache: {}", id, ex);
         }
     }
 
@@ -346,11 +470,15 @@ public class RedisSeckillPurchaseService {
     }
 
     private boolean tryAcquireLoadLock(String lockKey, String lockValue) {
+        return tryAcquireGenericLock(lockKey, lockValue, LOAD_LOCK_TTL);
+    }
+
+    private boolean tryAcquireGenericLock(String lockKey, String lockValue, Duration ttl) {
         try {
-            Boolean locked = stringRedisTemplate.opsForValue().setIfAbsent(lockKey, lockValue, LOAD_LOCK_TTL);
+            Boolean locked = stringRedisTemplate.opsForValue().setIfAbsent(lockKey, lockValue, ttl);
             return Boolean.TRUE.equals(locked);
         } catch (RuntimeException ex) {
-            log.warn("Failed to acquire v2 Redis goods load lock: {}", lockKey, ex);
+            log.warn("Failed to acquire v2 Redis lock: {}", lockKey, ex);
             return false;
         }
     }
@@ -377,7 +505,7 @@ public class RedisSeckillPurchaseService {
             return cachedGoods;
         }
 
-        return loadCachedGoodsFromDb(id);
+        return loadCachedGoodsWithMutex(id);
     }
 
     private CachedGoods readCachedGoods(Long id) {
@@ -407,15 +535,15 @@ public class RedisSeckillPurchaseService {
         }
     }
 
-    private CachedGoods loadCachedGoodsFromDb(Long id) {
-        return loadCachedGoodsFromDb(id, false);
+    private CachedGoods loadCachedGoodsWithMutex(Long id) {
+        return loadCachedGoodsWithMutex(id, false);
     }
 
     private CachedGoods reloadCachedGoodsFromDb(Long id) {
-        return loadCachedGoodsFromDb(id, true);
+        return loadCachedGoodsWithMutex(id, true);
     }
 
-    private CachedGoods loadCachedGoodsFromDb(Long id, boolean forceReload) {
+    private CachedGoods loadCachedGoodsWithMutex(Long id, boolean forceReload) {
         String lockKey = buildLoadLockKey(id);
         String lockValue = UUID.randomUUID().toString();
         boolean locked = tryAcquireLoadLock(lockKey, lockValue);
@@ -433,7 +561,7 @@ public class RedisSeckillPurchaseService {
         }
 
         for (int i = 0; i < 3; i++) {
-            sleepQuietly(LOAD_LOCK_WAIT);
+            sleepQuietly(withJitter(LOAD_LOCK_WAIT, 10));
             CachedGoods cachedGoods = readCachedGoods(id);
             if (cachedGoods != null && (!forceReload || hasStockCache(id))) {
                 return cachedGoods;
@@ -489,6 +617,12 @@ public class RedisSeckillPurchaseService {
 
         if (!Integer.valueOf(1).equals(requestDTO.getPurchaseQuantity())) {
             throw new BizException(ResultCode.UNSUPPORTED_PURCHASE_QUANTITY, HttpStatus.BAD_REQUEST);
+        }
+    }
+
+    private void validateGoodsId(Long id) {
+        if (id == null || id <= 0) {
+            throw new BizException(ResultCode.INVALID_PARAM, HttpStatus.BAD_REQUEST);
         }
     }
 
@@ -703,16 +837,17 @@ public class RedisSeckillPurchaseService {
         return switch (resultCode) {
             case INVALID_PARAM, PARAM_MISSING, PARAM_TYPE_MISMATCH, UNSUPPORTED_PURCHASE_QUANTITY, REQUEST_ID_MISSING ->
                     HttpStatus.BAD_REQUEST;
-            case GOODS_NOT_FOUND, ACTIVITY_NOT_FOUND, PRODUCT_NOT_FOUND ->
+            case GOODS_NOT_FOUND, ACTIVITY_NOT_FOUND, PRODUCT_NOT_FOUND, PURCHASE_REQUEST_NOT_FOUND ->
                     HttpStatus.NOT_FOUND;
             case STOCK_NOT_ENOUGH, PRODUCT_OFFLINE, ACTIVITY_NOT_STARTED, ACTIVITY_ENDED,
                  GOODS_UNAVAILABLE, ACTIVITY_UNAVAILABLE, REPEAT_PURCHASE,
-                 EXCEED_LIMIT_PER_USER, REQUEST_DUPLICATED ->
+                 EXCEED_LIMIT_PER_USER, REQUEST_DUPLICATED, PURCHASE_FAILED ->
                     HttpStatus.OK;
             case SUCCESS, USER_RECORD_STATUS_INVALID, ORDER_CREATE_FAILED, ORDER_NOT_FOUND,
                  ORDER_STATUS_INVALID, DEDUCT_STOCK_FAILED, USER_RECORD_CREATE_FAILED,
                  USER_RECORD_UPDATE_FAILED, STOCK_LOG_CREATE_FAILED, CONFIGURATION_ERROR,
-                 DATABASE_ERROR, TIME_CONFIG_INVALID, INTERNAL_ERROR, CACHE_WARM_UP_FAILED ->
+                 DATABASE_ERROR, TIME_CONFIG_INVALID, INTERNAL_ERROR, CACHE_WARM_UP_FAILED,
+                 MQ_SEND_FAILED ->
                     HttpStatus.INTERNAL_SERVER_ERROR;
         };
     }
@@ -743,6 +878,13 @@ public class RedisSeckillPurchaseService {
             return Duration.ofMinutes(10);
         }
         return ttl;
+    }
+
+    private static Duration withJitter(Duration base, int maxJitterSeconds) {
+        if (maxJitterSeconds <= 0) {
+            return base;
+        }
+        return base.plusSeconds(ThreadLocalRandom.current().nextInt(maxJitterSeconds + 1));
     }
 
     private static String requiredString(Map<Object, Object> values, String key) {

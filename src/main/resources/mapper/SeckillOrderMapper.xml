@@ -50,4 +50,24 @@
         where id = #{id}
     </select>
 
+    <select id="selectByOrderNo" resultType="SeckillOrderDO">
+        select
+            id,
+            order_no,
+            user_id,
+            activity_id,
+            seckill_goods_id,
+            product_id,
+            purchase_quantity,
+            unit_price,
+            total_amount,
+            order_status,
+            remark,
+            create_time,
+            update_time
+        from seckill_order
+        where order_no = #{orderNo}
+        limit 1
+    </select>
+
 </mapper>

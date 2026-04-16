@@ -13,4 +13,7 @@ public interface UserSeckillRecordMapper {
 	int updateToSuccess(@Param("recordId") Long recordId,
 						@Param("orderId") Long orderId);
 
+	int updateStatus(@Param("recordId") Long recordId,
+					 @Param("recordStatus") Integer recordStatus);
+
 }

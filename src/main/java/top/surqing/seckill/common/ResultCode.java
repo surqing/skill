@@ -32,6 +32,8 @@ public enum ResultCode {
     EXCEED_LIMIT_PER_USER(30002, "已超过单人限购数量"),
     REQUEST_DUPLICATED(30003, "重复请求，请勿重复提交"),
     USER_RECORD_STATUS_INVALID(30004, "用户抢购记录状态异常"),
+    PURCHASE_REQUEST_NOT_FOUND(30005, "抢购请求不存在"),
+    PURCHASE_FAILED(30006, "抢购请求处理失败"),
 
     // ===== 400xx：订单相关错误 =====
     ORDER_CREATE_FAILED(40001, "订单创建失败"),
@@ -46,6 +48,9 @@ public enum ResultCode {
 
     // ===== 600xx： 缓存问题 =====
     CACHE_WARM_UP_FAILED(60001, "缓存预热失败"),
+
+    // ===== 700xx：消息队列问题 =====
+    MQ_SEND_FAILED(70001, "抢购消息发送失败"),
 
     // ===== 900xx：系统与配置错误 =====
     CONFIGURATION_ERROR(90001, "系统配置异常"),

@@ -19,7 +19,8 @@ python pyburst.py \
   --requests 12000 \
   --concurrency 2400 \
   --base-url http://192.168.1.94:8080 \
-  --start-user-id 9000
+  --start-user-id 9000 \
+  --api-version v1
 ```
 
 说明：
@@ -30,6 +31,8 @@ python pyburst.py \
 4. 服务地址 `http://192.168.1.94:8080`
 5. 起始用户 ID `9000`
 6. 压测场景为默认 `unique`，即每个请求使用不同用户和不同 `clientRequestId`
+7. 客户端请求前缀示例：`burst-20260415194035`
+8. 单请求超时：`8.0s`，`warmup=False`
 
 ## 3. 压测前商品快照
 
@@ -57,13 +60,13 @@ network error count: 0
 malformed response count: 0
 unique orderId count: 100
 unique orderNo count: 100
-duration(ms): 12420
-throughput(req/s): 966.18
-latency avg(ms): 2015.82
-latency p50(ms): 1671.46
-latency p95(ms): 4179.12
-latency p99(ms): 4820.86
-latency max(ms): 7769.73
+duration(ms): 9654
+throughput(req/s): 1243.07
+latency avg(ms): 1733.38
+latency p50(ms): 1452.08
+latency p95(ms): 3153.14
+latency p99(ms): 3852.92
+latency max(ms): 4040.80
 http status count:
   200: 12000
 api code count:
@@ -87,13 +90,13 @@ api message count:
 | 响应解析异常数 | `0` |
 | 唯一订单 ID 数 | `100` |
 | 唯一订单号数 | `100` |
-| 压测总耗时 | `12420 ms` |
-| 吞吐量 | `966.18 req/s` |
-| 平均延迟 | `2015.82 ms` |
-| P50 延迟 | `1671.46 ms` |
-| P95 延迟 | `4179.12 ms` |
-| P99 延迟 | `4820.86 ms` |
-| 最大延迟 | `7769.73 ms` |
+| 压测总耗时 | `9654 ms` |
+| 吞吐量 | `1243.07 req/s` |
+| 平均延迟 | `1733.38 ms` |
+| P50 延迟 | `1452.08 ms` |
+| P95 延迟 | `3153.14 ms` |
+| P99 延迟 | `3852.92 ms` |
+| 最大延迟 | `4040.80 ms` |
 
 ## 6. HTTP 状态码分布
 
@@ -149,7 +152,7 @@ after: goodsId=3001 availableStock=0 seckillStock=100 canPurchase=False reason=�
 
 ### 9.3 性能观察
 
-本轮压测吞吐量为 `966.18 req/s`，P95 延迟为 `4179.12 ms`，P99 延迟为 `4820.86 ms`。
+本轮压测吞吐量为 `1243.07 req/s`，P95 延迟为 `3153.14 ms`，P99 延迟为 `3852.92 ms`。
 
 这说明 v1 同步事务版在高并发下可以保持库存正确性，但延迟已经较高。主要原因通常包括：
 
@@ -174,3 +177,4 @@ after: goodsId=3001 availableStock=0 seckillStock=100 canPurchase=False reason=�
 | 日期 | 版本 | 变更内容 |
 |------|------|------|
 | 2026-04-15 | v0.1 | 记录 `goodsId=3001` 在 `12000` 请求、`2400` 并发下的 v1 同步事务版压测结果 |
+| 2026-04-15 | v0.2 | 重新记录同配置复测结果（`apiVersion=v1`）：耗时 `9654 ms`、吞吐 `1243.07 req/s`、P95 `3153.14 ms`，库存与成功订单仍保持 `100` 对齐 |

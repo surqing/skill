@@ -124,8 +124,8 @@ def post_json(url: str, timeout: float) -> tuple[int, dict[str, Any] | None, str
         return 0, None, str(exc)
 
 
-def warmup_if_needed(args: argparse.Namespace) -> bool:
-    if args.api_version != "v2" or not args.warmup:
+def warmup_redis_if_needed(args: argparse.Namespace) -> bool:
+    if args.api_version not in {"v2", "v3"}:
         return True
 
     status, obj, raw = post_json(args.warmup_url, args.timeout)
@@ -144,7 +144,7 @@ def warmup_if_needed(args: argparse.Namespace) -> bool:
 
     data = obj.get("data")
     stock = data.get("availableStock") if isinstance(data, dict) else None
-    print(f"warmup: ok goodsId={args.goods_id} availableStock={stock}")
+    print(f"warmup: ok endpoint={args.warmup_url} goodsId={args.goods_id} availableStock={stock}")
     return True
 
 
@@ -241,10 +241,10 @@ def run(args: argparse.Namespace) -> int:
     print(f"endpoint={args.purchase_url}")
     print(f"scenario={args.scenario} purchaseQuantity={args.purchase_quantity}")
     print(f"startUserId={args.start_user_id} clientRequestPrefix={args.client_request_prefix}")
-    print(f"timeout={args.timeout}s warmup={args.warmup and args.api_version == 'v2'}")
+    print(f"timeout={args.timeout}s warmup={args.api_version in {'v2', 'v3'}}")
     print()
 
-    if not warmup_if_needed(args):
+    if not warmup_redis_if_needed(args):
         return 1
 
     if args.preflight and not print_detail_snapshot("before", args):
@@ -330,7 +330,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--requests", type=int, default=300, help="total request count")
     parser.add_argument("--concurrency", type=int, default=60, help="worker thread count")
     parser.add_argument("--base-url", default="http://localhost:8080", help="server base URL")
-    parser.add_argument("--api-version", choices=["v1", "v2"], default=os.getenv("API_VERSION", "v1"), help="API version")
+    parser.add_argument("--api-version", choices=["v1", "v2", "v3"], default=os.getenv("API_VERSION", "v1"), help="API version")
     parser.add_argument("--start-user-id", type=int, default=default_start_user_id, help="start user id")
     parser.add_argument(
         "--scenario",
@@ -341,10 +341,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--purchase-quantity", type=int, default=int(os.getenv("PURCHASE_QUANTITY", "1")))
     parser.add_argument("--client-request-prefix", default=os.getenv("CLIENT_REQUEST_PREFIX", default_prefix))
     parser.add_argument("--timeout", type=float, default=float(os.getenv("REQUEST_TIMEOUT", "8")))
-    parser.add_argument("--no-warmup", dest="warmup", action="store_false", help="skip v2 Redis warmup")
     parser.add_argument("--no-preflight", dest="preflight", action="store_false", help="skip before detail check")
     parser.add_argument("--no-detail-snapshot", dest="detail_snapshot", action="store_false", help="skip detail snapshots")
-    parser.set_defaults(preflight=True, detail_snapshot=True, warmup=True)
+    parser.set_defaults(preflight=True, detail_snapshot=True)
     return parser
 
 
