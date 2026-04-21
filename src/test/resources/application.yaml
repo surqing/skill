@@ -1,0 +1,7 @@
+seckill:
+  v2:
+    scheduler:
+      enabled: false
+  v3:
+    scheduler:
+      enabled: false

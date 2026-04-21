@@ -14,6 +14,10 @@ import top.surqing.seckill.mapper.SeckillGoodsMapper;
 import top.surqing.seckill.mapper.SeckillOrderMapper;
 import top.surqing.seckill.mapper.StockLogMapper;
 import top.surqing.seckill.mapper.UserSeckillRecordMapper;
+import top.surqing.seckill.vo.SeckillGoodsDetailVO;
+
+import java.math.BigDecimal;
+import java.time.LocalDateTime;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -74,11 +78,53 @@ class RedisSeckillPurchaseServiceTest {
         verify(stringRedisTemplate, never()).opsForHash();
     }
 
+    @Test
+    void getDetailById_shouldUseTimeWindowInsteadOfGoodsStatus() {
+        SeckillGoodsDetailVO detailVO = buildDetailVO();
+        detailVO.setGoodsStatus(1);
+        detailVO.setStartTime(LocalDateTime.now().plusMinutes(5));
+        detailVO.setEndTime(LocalDateTime.now().plusMinutes(15));
+        when(seckillGoodsMapper.selectDetailById(3001L)).thenReturn(detailVO);
+
+        SeckillGoodsDetailVO response = redisSeckillPurchaseService.getDetailById(3001L);
+
+        assertThat(response.getCanPurchase()).isFalse();
+        assertThat(response.getPurchaseDisabledReason()).isEqualTo(ResultCode.ACTIVITY_NOT_STARTED.getMessage());
+    }
+
+    @Test
+    void getDetailById_shouldRejectDisabledActivitySwitch() {
+        SeckillGoodsDetailVO detailVO = buildDetailVO();
+        detailVO.setActivityStatus(4);
+        when(seckillGoodsMapper.selectDetailById(3001L)).thenReturn(detailVO);
+
+        SeckillGoodsDetailVO response = redisSeckillPurchaseService.getDetailById(3001L);
+
+        assertThat(response.getCanPurchase()).isFalse();
+        assertThat(response.getPurchaseDisabledReason()).isEqualTo(ResultCode.ACTIVITY_UNAVAILABLE.getMessage());
+    }
+
     private SeckillPurchaseRequestDTO buildRequest() {
         SeckillPurchaseRequestDTO requestDTO = new SeckillPurchaseRequestDTO();
         requestDTO.setUserId(9001L);
         requestDTO.setPurchaseQuantity(1);
         requestDTO.setClientRequestId("req-001");
         return requestDTO;
+    }
+
+    private SeckillGoodsDetailVO buildDetailVO() {
+        SeckillGoodsDetailVO detailVO = new SeckillGoodsDetailVO();
+        detailVO.setSeckillGoodsId(3001L);
+        detailVO.setActivityId(2001L);
+        detailVO.setProductId(1001L);
+        detailVO.setSeckillPrice(new BigDecimal("4999.00"));
+        detailVO.setAvailableStock(100);
+        detailVO.setLimitPerUser(1);
+        detailVO.setGoodsStatus(2);
+        detailVO.setActivityStatus(2);
+        detailVO.setProductStatus(1);
+        detailVO.setStartTime(LocalDateTime.now().minusMinutes(10));
+        detailVO.setEndTime(LocalDateTime.now().plusMinutes(10));
+        return detailVO;
     }
 }

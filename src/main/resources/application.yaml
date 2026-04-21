@@ -21,7 +21,7 @@ server:
   port: 8080
 
 mybatis:
-  mapper-locations: classpath:/mapper/*.xml
+  mapper-locations: classpath*:mapper/*.xml
   type-aliases-package: top.surqing.seckill.domain, top.surqing.seckill.vo
   configuration:
     map-underscore-to-camel-case: true

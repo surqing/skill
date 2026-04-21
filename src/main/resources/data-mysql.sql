@@ -15,7 +15,7 @@ VALUES
         2001,
         '本地秒杀演示专场',
         '启动应用后默认处于进行中，方便直接联调和测试',
-        DATE_SUB(NOW(), INTERVAL 10 MINUTE),
+        DATE_SUB(NOW(), INTERVAL 1 MINUTE),
         DATE_ADD(NOW(), INTERVAL 2 HOUR),
         2
     );
@@ -28,16 +28,16 @@ INSERT INTO `seckill_goods`
 VALUES
     (
         3001, 2001, 1001,
-        4999.00, 1000, 1000,
+        4999.00, 5000, 5000,
         1, 2, 0,
-        DATE_SUB(NOW(), INTERVAL 10 MINUTE),
+        DATE_ADD(NOW(), INTERVAL 1 MINUTE),
         DATE_ADD(NOW(), INTERVAL 2 HOUR)
     ),
     (
         3002, 2001, 1002,
         1799.00, 50, 50,
         1, 2, 0,
-        DATE_SUB(NOW(), INTERVAL 10 MINUTE),
+        DATE_ADD(NOW(), INTERVAL 1 MINUTE),
         DATE_ADD(NOW(), INTERVAL 2 HOUR)
     );
 

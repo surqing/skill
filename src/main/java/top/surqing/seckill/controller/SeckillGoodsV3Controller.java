@@ -36,7 +36,7 @@ public class SeckillGoodsV3Controller {
 
     @GetMapping("/{id}/detail")
     public ApiResponse<SeckillGoodsDetailVO> getDetailById(@PathVariable Long id) {
-        return ApiResponse.success(seckillGoodsService.getDetailById(id));
+        return ApiResponse.success(redisMqSeckillPurchaseService.getDetailById(id));
     }
 
     @PostMapping("/{id}/warmup")

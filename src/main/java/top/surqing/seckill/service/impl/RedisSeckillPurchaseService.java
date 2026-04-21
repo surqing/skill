@@ -42,6 +42,8 @@ public class RedisSeckillPurchaseService {
 
     private static final Logger log = LoggerFactory.getLogger(RedisSeckillPurchaseService.class);
 
+    private static final int ACTIVITY_STATUS_ENABLED = 2;
+    private static final int PRODUCT_STATUS_ONLINE = 1;
     private static final String KEY_PREFIX = "seckill:v2:goods:";
     private static final String ALL_KEYS_PATTERN = KEY_PREFIX + "*";
     private static final String VALID_IDS_KEY = KEY_PREFIX + "valid-ids";
@@ -59,6 +61,7 @@ public class RedisSeckillPurchaseService {
     private static final Duration VALID_IDS_TTL = Duration.ofMinutes(5);
     private static final Duration VALID_IDS_EMPTY_TTL = Duration.ofSeconds(30);
     private static final Duration VALID_IDS_LOAD_LOCK_TTL = Duration.ofSeconds(5);
+    private static final Duration WARMUP_LOCK_TTL = Duration.ofSeconds(30);
 
     private static final DefaultRedisScript<String> PURCHASE_SCRIPT = new DefaultRedisScript<>("""
             local infoKey = KEYS[1]
@@ -82,19 +85,17 @@ public class RedisSeckillPurchaseService {
                 return 'UNSUPPORTED_PURCHASE_QUANTITY'
             end
 
-            local goodsStatus = tonumber(redis.call('HGET', infoKey, 'goodsStatus'))
             local activityStatus = tonumber(redis.call('HGET', infoKey, 'activityStatus'))
             local productStatus = tonumber(redis.call('HGET', infoKey, 'productStatus'))
             local startMillis = tonumber(redis.call('HGET', infoKey, 'startMillis'))
             local endMillis = tonumber(redis.call('HGET', infoKey, 'endMillis'))
             local limitPerUser = tonumber(redis.call('HGET', infoKey, 'limitPerUser'))
 
-            if goodsStatus == nil or activityStatus == nil or productStatus == nil
+            if activityStatus == nil or productStatus == nil
                 or startMillis == nil or endMillis == nil or limitPerUser == nil then
                 return 'TIME_CONFIG_INVALID'
             end
 
-            if goodsStatus ~= 2 then return 'GOODS_UNAVAILABLE' end
             if activityStatus ~= 2 then return 'ACTIVITY_UNAVAILABLE' end
             if productStatus ~= 1 then return 'PRODUCT_OFFLINE' end
             if nowMillis < startMillis then return 'ACTIVITY_NOT_STARTED' end
@@ -221,6 +222,38 @@ public class RedisSeckillPurchaseService {
         return goodsDetailVO;
     }
 
+    public boolean tryWarmUp(Long id) {
+        validateGoodsId(id);
+        String lockKey = buildWarmupLockKey(id);
+        String lockValue = UUID.randomUUID().toString();
+        if (!tryAcquireGenericLock(lockKey, lockValue, WARMUP_LOCK_TTL)) {
+            return false;
+        }
+
+        try {
+            warmUp(id);
+            return true;
+        } finally {
+            releaseLoadLock(lockKey, lockValue);
+        }
+    }
+
+    public void evictGoodsCache(Long id) {
+        validateGoodsId(id);
+        deleteGoodsCache(id);
+    }
+
+    public SeckillGoodsDetailVO getDetailById(Long id) {
+        validateGoodsId(id);
+        SeckillGoodsDetailVO goodsDetailVO = seckillGoodsMapper.selectDetailById(id);
+        if (goodsDetailVO == null) {
+            throw new BizException(ResultCode.GOODS_NOT_FOUND, HttpStatus.NOT_FOUND);
+        }
+
+        applyV2Availability(goodsDetailVO);
+        return goodsDetailVO;
+    }
+
     @Transactional(rollbackFor = Exception.class)
     public SeckillPurchaseResponseVO purchase(Long id, SeckillPurchaseRequestDTO requestDTO) {
         // 校验请求体参数合法性
@@ -324,7 +357,6 @@ public class RedisSeckillPurchaseService {
         goodsInfo.put("seckillPrice", goodsDetailVO.getSeckillPrice().toPlainString());
         // 信息中不存库存，库存以 stockKey 为准
         goodsInfo.put("limitPerUser", String.valueOf(goodsDetailVO.getLimitPerUser()));
-        goodsInfo.put("goodsStatus", String.valueOf(goodsDetailVO.getGoodsStatus()));
         goodsInfo.put("activityStatus", String.valueOf(goodsDetailVO.getActivityStatus()));
         goodsInfo.put("productStatus", String.valueOf(goodsDetailVO.getProductStatus()));
         goodsInfo.put("startMillis", String.valueOf(toEpochMillis(goodsDetailVO.getStartTime())));
@@ -633,13 +665,54 @@ public class RedisSeckillPurchaseService {
                 || goodsDetailVO.getSeckillPrice() == null
                 || goodsDetailVO.getAvailableStock() == null
                 || goodsDetailVO.getLimitPerUser() == null
-                || goodsDetailVO.getGoodsStatus() == null
                 || goodsDetailVO.getActivityStatus() == null
                 || goodsDetailVO.getProductStatus() == null
                 || goodsDetailVO.getStartTime() == null
                 || goodsDetailVO.getEndTime() == null) {
             throw new BizException(ResultCode.CONFIGURATION_ERROR, HttpStatus.INTERNAL_SERVER_ERROR);
         }
+    }
+
+    private void applyV2Availability(SeckillGoodsDetailVO goodsDetailVO) {
+        PurchaseAvailability purchaseAvailability = calculateV2Availability(goodsDetailVO);
+        goodsDetailVO.setCanPurchase(purchaseAvailability.canPurchase());
+        goodsDetailVO.setPurchaseDisabledReason(purchaseAvailability.errorCode() == null
+                ? null
+                : purchaseAvailability.errorCode().getMessage());
+    }
+
+    private PurchaseAvailability calculateV2Availability(SeckillGoodsDetailVO detailVO) {
+        LocalDateTime now = LocalDateTime.now();
+
+        if (!isActivityEnabled(detailVO.getActivityStatus())) {
+            return new PurchaseAvailability(false, ResultCode.ACTIVITY_UNAVAILABLE);
+        }
+
+        if (detailVO.getProductStatus() == null || detailVO.getProductStatus() != PRODUCT_STATUS_ONLINE) {
+            return new PurchaseAvailability(false, ResultCode.PRODUCT_OFFLINE);
+        }
+
+        if (detailVO.getStartTime() == null || detailVO.getEndTime() == null) {
+            return new PurchaseAvailability(false, ResultCode.TIME_CONFIG_INVALID);
+        }
+
+        if (now.isBefore(detailVO.getStartTime())) {
+            return new PurchaseAvailability(false, ResultCode.ACTIVITY_NOT_STARTED);
+        }
+
+        if (now.isAfter(detailVO.getEndTime())) {
+            return new PurchaseAvailability(false, ResultCode.ACTIVITY_ENDED);
+        }
+
+        if (detailVO.getAvailableStock() == null || detailVO.getAvailableStock() <= 0) {
+            return new PurchaseAvailability(false, ResultCode.STOCK_NOT_ENOUGH);
+        }
+
+        return new PurchaseAvailability(true, null);
+    }
+
+    private boolean isActivityEnabled(Integer activityStatus) {
+        return Integer.valueOf(ACTIVITY_STATUS_ENABLED).equals(activityStatus);
     }
 
     private AtomicBoolean registerRedisRollbackRelease(String stockKey,
@@ -868,6 +941,10 @@ public class RedisSeckillPurchaseService {
         return KEY_PREFIX + seckillGoodsId + ":load-lock";
     }
 
+    private static String buildWarmupLockKey(Long seckillGoodsId) {
+        return KEY_PREFIX + seckillGoodsId + ":warmup-lock";
+    }
+
     private static long toEpochMillis(LocalDateTime value) {
         return value.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
     }
@@ -935,6 +1012,9 @@ public class RedisSeckillPurchaseService {
             long ttl = ((endMillis + Duration.ofMinutes(10).toMillis()) - System.currentTimeMillis()) / 1000;
             return Math.max(ttl, Duration.ofMinutes(10).toSeconds());
         }
+    }
+
+    private record PurchaseAvailability(boolean canPurchase, ResultCode errorCode) {
     }
 
     private record PreDeductResult(String status,

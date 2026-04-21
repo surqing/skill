@@ -10,13 +10,14 @@
 | 数据库 | MySQL 8.0 |
 | 存储引擎 | InnoDB |
 | 字符集 | utf8mb4 |
-| 版本 | v1.0 |
-| 编写日期 | 2026-04-14 |
+| 版本 | v1.1 |
+| 编写日期 | 2026-04-16 |
 | 适用范围 | Spring Boot + MySQL + Redis + MQ 的商品秒杀后端系统 |
 
 > 说明：
 > 这份设计文档默认面向“教学版但具备工程合理性”的商品秒杀系统。
 > 它不是电商全域数据库设计，而是聚焦秒杀链路本身：活动配置、商品关联、库存控制、订单生成、重复下单防护、库存流水追踪。
+> 本文档已同步当前 v2/v3「时间窗主导」实现：表结构保持兼容，但 `activity_status` / `goods_status` 在 v2/v3 交易链路中的使用语义已经调整。
 
 ---
 
@@ -67,7 +68,8 @@
 
 1. 同一用户对同一秒杀商品只能成功下单一次。
 2. 用户在活动开始前、活动结束后、活动下线时都不能下单。
-3. 用户下单前必须先校验秒杀商品状态、活动时间、库存状态。
+3. 用户下单前必须先校验活动人工开关、商品上架状态、活动时间窗、库存状态。
+4. 在当前 v2/v3 实现中，是否“开始/结束”由 `start_time`、`end_time` 判定，不再依赖 `goods_status` 在 `T0` 被准时切换。
 
 ### 4.3 库存规则
 
@@ -169,7 +171,7 @@
 ### 6.2.2 设计原则
 
 1. 活动维度和商品维度拆分，便于一个活动挂多个商品。
-2. 活动状态需要可管理，支持预热、进行中、结束、下线等状态。
+2. 活动状态需要可管理，支持人工启停、强制下线等操作；在当前 v2/v3 实现里，它不再承担“未开始/进行中/已结束”的生命周期表达。
 3. 活动表主要负责“活动本身是否有效”，不直接存库存。
 
 ### 6.2.3 字段设计
@@ -181,7 +183,7 @@
 | `activity_desc` | varchar(512) | 是 | NULL | - | 活动描述 |
 | `start_time` | datetime | 否 | - | IDX | 活动开始时间 |
 | `end_time` | datetime | 否 | - | IDX | 活动结束时间 |
-| `activity_status` | tinyint | 否 | 1 | IDX | 活动状态：1-待开始，2-进行中，3-已结束，4-下线 |
+| `activity_status` | tinyint | 否 | 1 | IDX | 活动人工开关字段；当前 v2/v3 约定 `2` 表示可用，其余值视为不可用/下线/保留 |
 | `create_time` | datetime | 否 | CURRENT_TIMESTAMP | - | 创建时间 |
 | `update_time` | datetime | 否 | CURRENT_TIMESTAMP | - | 更新时间 |
 
@@ -196,9 +198,9 @@
 
 ### 6.2.5 设计说明
 
-1. `activity_status` 不建议完全依赖时间自动推导，因为实际运营中会存在“强制下线”“提前关闭”等需求。
-2. 活动时间是业务判断的重要条件，建议始终保留显式字段。
-3. `start_time` 和 `end_time` 是查询当前有效活动的重要条件。
+1. `activity_status` 在当前 v2/v3 交易链路中更适合作为人工开关使用，时间生命周期由 `start_time`、`end_time` 判定。
+2. 保留 `activity_status` 的原因，是为了支持“强制下线”“提前关闭”“运营禁用”等非时间维度控制。
+3. `start_time` 和 `end_time` 是查询当前有效活动、做 Redis 提前预热和下单时间窗判断的重要条件。
 
 ---
 
@@ -222,6 +224,7 @@
 2. 秒杀价格属于活动商品维度，不属于商品基础维度。
 3. 要为并发扣库存预留必要字段，比如 `available_stock` 和 `version`。
 4. 为了便于查询，可以在秒杀商品表冗余活动时间，但活动主时间仍以活动表为准。
+5. 在当前 v2/v3 实现中，秒杀商品是否“开始/结束”由时间窗判定，`goods_status` 保留用于后台配置兼容和后续扩展，不再作为交易入口的生命周期开关。
 
 ### 6.3.3 字段设计
 
@@ -234,7 +237,7 @@
 | `seckill_stock` | int unsigned | 否 | 0 | - | 秒杀总库存 |
 | `available_stock` | int unsigned | 否 | 0 | - | 当前可用库存 |
 | `limit_per_user` | int unsigned | 否 | 1 | - | 单用户限购数量 |
-| `goods_status` | tinyint | 否 | 1 | IDX | 状态：1-待开始，2-进行中，3-已结束，4-下线 |
+| `goods_status` | tinyint | 否 | 1 | IDX | 保留字段；可用于后台配置、兼容历史状态机或后续扩展，但当前 v2/v3 交易链路不再依赖它表达开始/结束 |
 | `version` | int unsigned | 否 | 0 | - | 乐观锁版本号 |
 | `start_time` | datetime | 否 | - | IDX | 秒杀商品开始时间，通常与活动时间一致或更细粒度 |
 | `end_time` | datetime | 否 | - | IDX | 秒杀商品结束时间 |
@@ -256,7 +259,9 @@
 | `PRIMARY` | `id` | 主键 | 唯一标识秒杀商品 |
 | `uk_activity_product` | `activity_id`, `product_id` | 唯一索引 | 防止同一活动重复绑定同一商品 |
 | `idx_product_id` | `product_id` | 普通索引 | 通过商品查秒杀配置 |
-| `idx_goods_status_time` | `goods_status`, `start_time`, `end_time` | 联合索引 | 查询当前可参与的秒杀商品 |
+| `idx_goods_start_time` | `start_time` | 普通索引 | 支撑 T-10 分钟预热任务按开始时间窗口扫描 |
+| `idx_goods_end_time` | `end_time` | 普通索引 | 支撑结束后的缓存清理/对账任务按结束时间窗口扫描 |
+| `idx_goods_status_time` | `goods_status`, `start_time`, `end_time` | 联合索引 | 保留给后台管理或兼容旧状态机查询使用 |
 | `idx_activity_id` | `activity_id` | 普通索引 | 查询某活动下全部商品 |
 
 ### 6.3.6 设计说明
@@ -265,6 +270,7 @@
 2. `available_stock` 表示当前剩余库存，是实时扣减字段。
 3. `version` 主要用于乐观锁方案；如果使用条件更新 `available_stock > 0`，也可以不用它做唯一并发控制，但保留这个字段更利于后续演进。
 4. `start_time`、`end_time` 冗余在该表中，是为了提高秒杀商品直接查询的便利性；但活动总时间应以 `seckill_activity` 为主。
+5. 在当前 v2/v3 时间窗方案里，请求进入后会优先检查 `product_status`、`activity_status` 和 `start_time/end_time`，而不是依赖 `goods_status` 在秒杀开始瞬间被改成某个值。
 
 > 说明：
 > 在真正高并发的秒杀系统中，数据库不会直接承接全部请求流量，通常会先经过 Redis 预扣库存。
@@ -479,7 +485,6 @@ UPDATE seckill_goods
 SET available_stock = available_stock - 1,
     update_time = NOW()
 WHERE id = ?
-  AND goods_status = 2
   AND start_time <= NOW()
   AND end_time >= NOW()
   AND available_stock > 0;
@@ -625,7 +630,7 @@ CREATE TABLE `seckill_activity` (
   `activity_desc` varchar(512) DEFAULT NULL COMMENT '活动描述',
   `start_time` datetime NOT NULL COMMENT '活动开始时间',
   `end_time` datetime NOT NULL COMMENT '活动结束时间',
-  `activity_status` tinyint NOT NULL DEFAULT 1 COMMENT '活动状态：1-待开始，2-进行中，3-已结束，4-下线',
+  `activity_status` tinyint NOT NULL DEFAULT 1 COMMENT '活动人工开关：当前 v2/v3 约定 2-可用，其余值-不可用/保留',
   `create_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
   `update_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
   PRIMARY KEY (`id`),
@@ -646,7 +651,7 @@ CREATE TABLE `seckill_goods` (
   `seckill_stock` int unsigned NOT NULL DEFAULT 0 COMMENT '秒杀总库存',
   `available_stock` int unsigned NOT NULL DEFAULT 0 COMMENT '当前可用库存',
   `limit_per_user` int unsigned NOT NULL DEFAULT 1 COMMENT '单用户限购数量',
-  `goods_status` tinyint NOT NULL DEFAULT 1 COMMENT '状态：1-待开始，2-进行中，3-已结束，4-下线',
+  `goods_status` tinyint NOT NULL DEFAULT 1 COMMENT '保留字段：兼容历史状态机/后台配置，当前 v2/v3 交易链路不依赖其生命周期取值',
   `version` int unsigned NOT NULL DEFAULT 0 COMMENT '乐观锁版本号',
   `start_time` datetime NOT NULL COMMENT '秒杀开始时间',
   `end_time` datetime NOT NULL COMMENT '秒杀结束时间',
@@ -655,6 +660,8 @@ CREATE TABLE `seckill_goods` (
   PRIMARY KEY (`id`),
   UNIQUE KEY `uk_activity_product` (`activity_id`, `product_id`),
   KEY `idx_product_id` (`product_id`),
+  KEY `idx_goods_start_time` (`start_time`),
+  KEY `idx_goods_end_time` (`end_time`),
   KEY `idx_goods_status_time` (`goods_status`, `start_time`, `end_time`),
   KEY `idx_activity_id` (`activity_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='秒杀商品表';
@@ -769,8 +776,9 @@ SELECT
   sg.end_time
 FROM seckill_goods sg
 JOIN seckill_activity sa ON sa.id = sg.activity_id
+JOIN product p ON p.id = sg.product_id
 WHERE sa.activity_status = 2
-  AND sg.goods_status = 2
+  AND p.product_status = 1
   AND NOW() BETWEEN sg.start_time AND sg.end_time;
 ```
 
@@ -781,7 +789,8 @@ UPDATE seckill_goods
 SET available_stock = available_stock - 1,
     update_time = NOW()
 WHERE id = 3001
-  AND goods_status = 2
+  AND start_time <= NOW()
+  AND end_time >= NOW()
   AND available_stock > 0;
 ```
 

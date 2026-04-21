@@ -38,8 +38,14 @@ public class RedisMqSeckillPurchaseService {
 
     private static final Logger log = LoggerFactory.getLogger(RedisMqSeckillPurchaseService.class);
 
+    private static final int ACTIVITY_STATUS_ENABLED = 2;
+    private static final int PRODUCT_STATUS_ONLINE = 1;
     private static final String KEY_PREFIX = "seckill:v3:goods:";
     private static final String ALL_KEYS_PATTERN = KEY_PREFIX + "*";
+    private static final String VALID_IDS_KEY = KEY_PREFIX + "valid-ids";
+    private static final String VALID_IDS_LOADED_KEY = KEY_PREFIX + "valid-ids:loaded";
+    private static final String VALID_IDS_LOAD_LOCK_KEY = KEY_PREFIX + "valid-ids:load-lock";
+    private static final String VALID_IDS_SENTINEL = "__loaded__";
     private static final String OK = "OK";
     private static final String PENDING = "PENDING";
     private static final String SUCCESS = "SUCCESS";
@@ -49,7 +55,11 @@ public class RedisMqSeckillPurchaseService {
     private static final Duration EMPTY_GOODS_TTL = Duration.ofSeconds(30);
     private static final Duration LOAD_LOCK_TTL = Duration.ofSeconds(3);
     private static final Duration LOAD_LOCK_WAIT = Duration.ofMillis(50);
+    private static final Duration VALID_IDS_TTL = Duration.ofMinutes(5);
+    private static final Duration VALID_IDS_EMPTY_TTL = Duration.ofSeconds(30);
+    private static final Duration VALID_IDS_LOAD_LOCK_TTL = Duration.ofSeconds(5);
     private static final Duration MIN_USER_STATE_TTL = Duration.ofHours(24);
+    private static final Duration WARMUP_LOCK_TTL = Duration.ofSeconds(30);
 
     private static final DefaultRedisScript<String> PURCHASE_SCRIPT = new DefaultRedisScript<>("""
             local infoKey = KEYS[1]
@@ -66,18 +76,16 @@ public class RedisMqSeckillPurchaseService {
             if redis.call('HGET', infoKey, 'empty') == '1' then return 'GOODS_NOT_FOUND' end
             if quantity == nil or quantity <= 0 or quantity ~= 1 then return 'UNSUPPORTED_PURCHASE_QUANTITY' end
 
-            local goodsStatus = tonumber(redis.call('HGET', infoKey, 'goodsStatus'))
             local activityStatus = tonumber(redis.call('HGET', infoKey, 'activityStatus'))
             local productStatus = tonumber(redis.call('HGET', infoKey, 'productStatus'))
             local startMillis = tonumber(redis.call('HGET', infoKey, 'startMillis'))
             local endMillis = tonumber(redis.call('HGET', infoKey, 'endMillis'))
             local limitPerUser = tonumber(redis.call('HGET', infoKey, 'limitPerUser'))
-            if goodsStatus == nil or activityStatus == nil or productStatus == nil
+            if activityStatus == nil or productStatus == nil
                 or startMillis == nil or endMillis == nil or limitPerUser == nil then
                 return 'TIME_CONFIG_INVALID'
             end
 
-            if goodsStatus ~= 2 then return 'GOODS_UNAVAILABLE' end
             if activityStatus ~= 2 then return 'ACTIVITY_UNAVAILABLE' end
             if productStatus ~= 1 then return 'PRODUCT_OFFLINE' end
             if nowMillis < startMillis then return 'ACTIVITY_NOT_STARTED' end
@@ -211,12 +219,45 @@ public class RedisMqSeckillPurchaseService {
         return goodsDetailVO;
     }
 
+    public boolean tryWarmUp(Long id) {
+        validateGoodsId(id);
+        String lockKey = buildWarmupLockKey(id);
+        String lockValue = UUID.randomUUID().toString();
+        if (!tryAcquireGenericLock(lockKey, lockValue, WARMUP_LOCK_TTL)) {
+            return false;
+        }
+
+        try {
+            warmUp(id);
+            return true;
+        } finally {
+            releaseLoadLock(lockKey, lockValue);
+        }
+    }
+
+    public void evictGoodsCache(Long id) {
+        validateGoodsId(id);
+        deleteGoodsCache(id);
+    }
+
+    public SeckillGoodsDetailVO getDetailById(Long id) {
+        validateGoodsId(id);
+        SeckillGoodsDetailVO goodsDetailVO = seckillGoodsMapper.selectDetailById(id);
+        if (goodsDetailVO == null) {
+            throw new BizException(ResultCode.GOODS_NOT_FOUND, HttpStatus.NOT_FOUND);
+        }
+
+        applyV3Availability(goodsDetailVO);
+        return goodsDetailVO;
+    }
+
     public SeckillPurchaseResultVO purchase(Long id, SeckillPurchaseRequestDTO requestDTO) {
         validateGoodsId(id);
         validatePurchaseRequest(requestDTO);
+        ensureValidGoodsId(id); // 防止缓存穿透
 
         CachedGoods cachedGoods = getCachedGoods(id);
-        String messageId = UUID.randomUUID().toString();
+        String messageId = UUID.randomUUID().toString(); // 构建 消息唯一 ID
         String orderNo = generateOrderNo();
         PreDeductResult preDeductResult = preDeductInRedis(cachedGoods, requestDTO, messageId, orderNo);
         if (CACHE_MISSING.equals(preDeductResult.status())) {
@@ -395,7 +436,6 @@ public class RedisMqSeckillPurchaseService {
         goodsInfo.put("productId", String.valueOf(goodsDetailVO.getProductId()));
         goodsInfo.put("seckillPrice", goodsDetailVO.getSeckillPrice().toPlainString());
         goodsInfo.put("limitPerUser", String.valueOf(goodsDetailVO.getLimitPerUser()));
-        goodsInfo.put("goodsStatus", String.valueOf(goodsDetailVO.getGoodsStatus()));
         goodsInfo.put("activityStatus", String.valueOf(goodsDetailVO.getActivityStatus()));
         goodsInfo.put("productStatus", String.valueOf(goodsDetailVO.getProductStatus()));
         goodsInfo.put("startMillis", String.valueOf(toEpochMillis(goodsDetailVO.getStartTime())));
@@ -406,6 +446,7 @@ public class RedisMqSeckillPurchaseService {
             stringRedisTemplate.opsForHash().putAll(cachedGoods.infoKey(), goodsInfo);
             stringRedisTemplate.opsForValue().set(cachedGoods.stockKey(), String.valueOf(goodsDetailVO.getAvailableStock()), ttl);
             stringRedisTemplate.expire(cachedGoods.infoKey(), ttl);
+            addValidGoodsId(goodsDetailVO.getSeckillGoodsId());
         } catch (RuntimeException ex) {
             log.error("Failed to warm up v3 Redis goods cache: {}", goodsDetailVO.getSeckillGoodsId(), ex);
             throw new BizException(ResultCode.CACHE_WARM_UP_FAILED, HttpStatus.INTERNAL_SERVER_ERROR);
@@ -418,8 +459,113 @@ public class RedisMqSeckillPurchaseService {
             stringRedisTemplate.opsForHash().put(infoKey, "empty", "1");
             stringRedisTemplate.expire(infoKey, withJitter(EMPTY_GOODS_TTL, 10));
             stringRedisTemplate.delete(buildStockKey(id));
+            removeValidGoodsId(id);
         } catch (RuntimeException ex) {
             log.warn("Failed to cache empty v3 Redis goods marker: {}", id, ex);
+        }
+    }
+
+    private void ensureValidGoodsId(Long id) {
+        ensureValidIdsLoaded();
+
+        Boolean valid;
+        try {
+            valid = stringRedisTemplate.opsForSet().isMember(VALID_IDS_KEY, String.valueOf(id));
+        } catch (RuntimeException ex) {
+            log.error("Failed to check v3 valid goods id set: {}", id, ex);
+            throw new BizException(ResultCode.CONFIGURATION_ERROR, HttpStatus.INTERNAL_SERVER_ERROR);
+        }
+
+        if (!Boolean.TRUE.equals(valid)) {
+            throw new BizException(ResultCode.GOODS_NOT_FOUND, HttpStatus.NOT_FOUND);
+        }
+    }
+
+    private void ensureValidIdsLoaded() {
+        if (isValidIdsLoaded()) {
+            return;
+        }
+
+        loadValidIdsWithLock();
+    }
+
+    private boolean isValidIdsLoaded() {
+        try {
+            return Boolean.TRUE.equals(stringRedisTemplate.hasKey(VALID_IDS_LOADED_KEY))
+                    && Boolean.TRUE.equals(stringRedisTemplate.hasKey(VALID_IDS_KEY));
+        } catch (RuntimeException ex) {
+            log.error("Failed to check v3 valid goods id cache", ex);
+            throw new BizException(ResultCode.CONFIGURATION_ERROR, HttpStatus.INTERNAL_SERVER_ERROR);
+        }
+    }
+
+    private void loadValidIdsWithLock() {
+        String lockValue = UUID.randomUUID().toString();
+        boolean locked = tryAcquireGenericLock(VALID_IDS_LOAD_LOCK_KEY, lockValue, VALID_IDS_LOAD_LOCK_TTL);
+
+        if (locked) {
+            try {
+                if (!isValidIdsLoaded()) {
+                    loadValidIdsFromDb();
+                }
+                return;
+            } finally {
+                releaseLoadLock(VALID_IDS_LOAD_LOCK_KEY, lockValue);
+            }
+        }
+
+        for (int i = 0; i < 10; i++) {
+            sleepQuietly(LOAD_LOCK_WAIT);
+            if (isValidIdsLoaded()) {
+                return;
+            }
+        }
+
+        loadValidIdsFromDb();
+    }
+
+    private void loadValidIdsFromDb() {
+        List<Long> validIds = seckillGoodsMapper.selectExistingSeckillGoodsIds();
+        Duration ttl = validIds.isEmpty()
+                ? withJitter(VALID_IDS_EMPTY_TTL, 10)
+                : withJitter(VALID_IDS_TTL, 30);
+
+        try {
+            stringRedisTemplate.delete(VALID_IDS_KEY);
+            stringRedisTemplate.opsForSet().add(VALID_IDS_KEY, buildValidIdMembers(validIds));
+            stringRedisTemplate.expire(VALID_IDS_KEY, ttl);
+            stringRedisTemplate.opsForValue().set(VALID_IDS_LOADED_KEY, "1", ttl);
+        } catch (RuntimeException ex) {
+            log.error("Failed to load v3 valid goods id cache", ex);
+            throw new BizException(ResultCode.CONFIGURATION_ERROR, HttpStatus.INTERNAL_SERVER_ERROR);
+        }
+    }
+
+    private String[] buildValidIdMembers(List<Long> validIds) {
+        String[] members = new String[validIds.size() + 1];
+        members[0] = VALID_IDS_SENTINEL;
+        for (int i = 0; i < validIds.size(); i++) {
+            members[i + 1] = String.valueOf(validIds.get(i));
+        }
+        return members;
+    }
+
+    private void addValidGoodsId(Long id) {
+        Duration ttl = withJitter(VALID_IDS_TTL, 30);
+        try {
+            stringRedisTemplate.opsForSet().add(VALID_IDS_KEY, VALID_IDS_SENTINEL, String.valueOf(id));
+            stringRedisTemplate.expire(VALID_IDS_KEY, ttl);
+            stringRedisTemplate.opsForValue().set(VALID_IDS_LOADED_KEY, "1", ttl);
+        } catch (RuntimeException ex) {
+            log.warn("Failed to add v3 valid goods id cache: {}", id, ex);
+        }
+    }
+
+    private void removeValidGoodsId(Long id) {
+        try {
+            stringRedisTemplate.opsForSet().remove(VALID_IDS_KEY, String.valueOf(id));
+        } catch (RuntimeException ex) {
+            log.warn("Failed to remove v3 valid goods id cache: {}", id, ex);
         }
     }
 
@@ -520,8 +666,12 @@ public class RedisMqSeckillPurchaseService {
     }
 
     private boolean tryAcquireLoadLock(String lockKey, String lockValue) {
+        return tryAcquireGenericLock(lockKey, lockValue, LOAD_LOCK_TTL);
+    }
+
+    private boolean tryAcquireGenericLock(String lockKey, String lockValue, Duration ttl) {
         try {
-            Boolean locked = stringRedisTemplate.opsForValue().setIfAbsent(lockKey, lockValue, LOAD_LOCK_TTL);
+            Boolean locked = stringRedisTemplate.opsForValue().setIfAbsent(lockKey, lockValue, ttl);
             return Boolean.TRUE.equals(locked);
         } catch (RuntimeException ex) {
             log.warn("Failed to acquire v3 Redis lock: {}", lockKey, ex);
@@ -591,13 +741,54 @@ public class RedisMqSeckillPurchaseService {
                 || goodsDetailVO.getSeckillPrice() == null
                 || goodsDetailVO.getAvailableStock() == null
                 || goodsDetailVO.getLimitPerUser() == null
-                || goodsDetailVO.getGoodsStatus() == null
                 || goodsDetailVO.getActivityStatus() == null
                 || goodsDetailVO.getProductStatus() == null
                 || goodsDetailVO.getStartTime() == null
                 || goodsDetailVO.getEndTime() == null) {
             throw new BizException(ResultCode.CONFIGURATION_ERROR, HttpStatus.INTERNAL_SERVER_ERROR);
         }
+    }
+
+    private void applyV3Availability(SeckillGoodsDetailVO goodsDetailVO) {
+        PurchaseAvailability purchaseAvailability = calculateV3Availability(goodsDetailVO);
+        goodsDetailVO.setCanPurchase(purchaseAvailability.canPurchase());
+        goodsDetailVO.setPurchaseDisabledReason(purchaseAvailability.errorCode() == null
+                ? null
+                : purchaseAvailability.errorCode().getMessage());
+    }
+
+    private PurchaseAvailability calculateV3Availability(SeckillGoodsDetailVO detailVO) {
+        LocalDateTime now = LocalDateTime.now();
+
+        if (!isActivityEnabled(detailVO.getActivityStatus())) {
+            return new PurchaseAvailability(false, ResultCode.ACTIVITY_UNAVAILABLE);
+        }
+
+        if (detailVO.getProductStatus() == null || detailVO.getProductStatus() != PRODUCT_STATUS_ONLINE) {
+            return new PurchaseAvailability(false, ResultCode.PRODUCT_OFFLINE);
+        }
+
+        if (detailVO.getStartTime() == null || detailVO.getEndTime() == null) {
+            return new PurchaseAvailability(false, ResultCode.TIME_CONFIG_INVALID);
+        }
+
+        if (now.isBefore(detailVO.getStartTime())) {
+            return new PurchaseAvailability(false, ResultCode.ACTIVITY_NOT_STARTED);
+        }
+
+        if (now.isAfter(detailVO.getEndTime())) {
+            return new PurchaseAvailability(false, ResultCode.ACTIVITY_ENDED);
+        }
+
+        if (detailVO.getAvailableStock() == null || detailVO.getAvailableStock() <= 0) {
+            return new PurchaseAvailability(false, ResultCode.STOCK_NOT_ENOUGH);
+        }
+
+        return new PurchaseAvailability(true, null);
+    }
+
+    private boolean isActivityEnabled(Integer activityStatus) {
+        return Integer.valueOf(ACTIVITY_STATUS_ENABLED).equals(activityStatus);
     }
 
     private BizException toBizException(String status) {
@@ -729,6 +920,10 @@ public class RedisMqSeckillPurchaseService {
         return KEY_PREFIX + seckillGoodsId + ":load-lock";
     }
 
+    private static String buildWarmupLockKey(Long seckillGoodsId) {
+        return KEY_PREFIX + seckillGoodsId + ":warmup-lock";
+    }
+
     private static long toEpochMillis(LocalDateTime value) {
         return value.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
     }
@@ -829,6 +1024,9 @@ public class RedisMqSeckillPurchaseService {
                                 String failureMessage) {
     }
 
+    private record PurchaseAvailability(boolean canPurchase, ResultCode errorCode) {
+    }
+
     private record PreDeductResult(String status,
                                    Long remainingStock,
                                    Long orderId,
@@ -855,6 +1053,7 @@ public class RedisMqSeckillPurchaseService {
             if (FAILED.equals(parts[0]) && parts.length >= 3) {
                 return new PreDeductResult(FAILED, null, null, null, null, intValue(parts[1]), parts[2]);
             }
+
             return new PreDeductResult(parts[0], null, null, null, null, null, null);
         }
     }

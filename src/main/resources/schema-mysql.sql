@@ -20,9 +20,7 @@ CREATE TABLE `product` (
                            `cover_image` varchar(512) DEFAULT NULL COMMENT '商品封面图地址',
                            `create_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
                            `update_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
-                           PRIMARY KEY (`id`),
-                           KEY `idx_product_name` (`product_name`),
-                           KEY `idx_product_status` (`product_status`)
+                           PRIMARY KEY (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='商品基础信息表';
 
 CREATE TABLE `seckill_activity` (
@@ -31,13 +29,10 @@ CREATE TABLE `seckill_activity` (
                                     `activity_desc` varchar(512) DEFAULT NULL COMMENT '活动描述',
                                     `start_time` datetime NOT NULL COMMENT '活动开始时间',
                                     `end_time` datetime NOT NULL COMMENT '活动结束时间',
-                                    `activity_status` tinyint NOT NULL DEFAULT 1 COMMENT '活动状态：1-待开始，2-进行中，3-已结束，4-下线',
+                                    `activity_status` tinyint NOT NULL DEFAULT 1 COMMENT '活动人工开关：当前 v2/v3 约定 2-可用，其余值-不可用/保留',
                                     `create_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
                                     `update_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
-                                    PRIMARY KEY (`id`),
-                                    KEY `idx_activity_name` (`activity_name`),
-                                    KEY `idx_activity_status` (`activity_status`),
-                                    KEY `idx_activity_time` (`start_time`, `end_time`)
+                                    PRIMARY KEY (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='秒杀活动表';
 
 CREATE TABLE `seckill_goods` (
@@ -48,7 +43,7 @@ CREATE TABLE `seckill_goods` (
                                  `seckill_stock` int unsigned NOT NULL DEFAULT 0 COMMENT '秒杀总库存',
                                  `available_stock` int unsigned NOT NULL DEFAULT 0 COMMENT '当前可用库存',
                                  `limit_per_user` int unsigned NOT NULL DEFAULT 1 COMMENT '单用户限购数量',
-                                 `goods_status` tinyint NOT NULL DEFAULT 1 COMMENT '状态：1-待开始，2-进行中，3-已结束，4-下线',
+                                 `goods_status` tinyint NOT NULL DEFAULT 1 COMMENT '保留字段：兼容历史状态机/后台配置，当前 v2/v3 交易链路不依赖其生命周期取值',
                                  `version` int unsigned NOT NULL DEFAULT 0 COMMENT '乐观锁版本号',
                                  `start_time` datetime NOT NULL COMMENT '秒杀开始时间',
                                  `end_time` datetime NOT NULL COMMENT '秒杀结束时间',
@@ -56,9 +51,8 @@ CREATE TABLE `seckill_goods` (
                                  `update_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
                                  PRIMARY KEY (`id`),
                                  UNIQUE KEY `uk_activity_product` (`activity_id`, `product_id`),
-                                 KEY `idx_product_id` (`product_id`),
-                                 KEY `idx_goods_status_time` (`goods_status`, `start_time`, `end_time`),
-                                 KEY `idx_activity_id` (`activity_id`)
+                                 KEY `idx_goods_start_time_id` (`start_time`, `id`),
+                                 KEY `idx_goods_end_time_id` (`end_time`, `id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='秒杀商品表';
 
 CREATE TABLE `seckill_order` (
@@ -76,12 +70,7 @@ CREATE TABLE `seckill_order` (
                                  `create_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
                                  `update_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
                                  PRIMARY KEY (`id`),
-                                 UNIQUE KEY `uk_order_no` (`order_no`),
-                                 KEY `idx_user_id` (`user_id`),
-                                 KEY `idx_seckill_goods_id` (`seckill_goods_id`),
-                                 KEY `idx_activity_id` (`activity_id`),
-                                 KEY `idx_order_status` (`order_status`),
-                                 KEY `idx_user_goods` (`user_id`, `seckill_goods_id`)
+                                 UNIQUE KEY `uk_order_no` (`order_no`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='秒杀订单表';
 
 CREATE TABLE `user_seckill_record` (
@@ -95,11 +84,7 @@ CREATE TABLE `user_seckill_record` (
                                        `create_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
                                        `update_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
                                        PRIMARY KEY (`id`),
-                                       UNIQUE KEY `uk_user_goods` (`user_id`, `seckill_goods_id`),
-                                       KEY `idx_activity_id` (`activity_id`),
-                                       KEY `idx_user_client_request_id` (`user_id`, `client_request_id`),
-                                       KEY `idx_order_id` (`order_id`),
-                                       KEY `idx_record_status` (`record_status`)
+                                       UNIQUE KEY `uk_user_goods` (`user_id`, `seckill_goods_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='用户秒杀记录表';
 
 CREATE TABLE `stock_log` (
@@ -114,8 +99,7 @@ CREATE TABLE `stock_log` (
                              `remark` varchar(255) DEFAULT NULL COMMENT '备注',
                              `create_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
                              PRIMARY KEY (`id`),
-                             KEY `idx_seckill_goods_id` (`seckill_goods_id`),
+                             KEY `idx_goods_time` (`seckill_goods_id`, `create_time`),
                              KEY `idx_order_no` (`order_no`),
-                             KEY `idx_change_type` (`change_type`),
                              KEY `idx_biz_no` (`biz_no`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='库存流水表';
