@@ -19,6 +19,7 @@ import top.surqing.seckill.mapper.UserSeckillRecordMapper;
 import top.surqing.seckill.mq.SeckillOrderCreateMessage;
 import top.surqing.seckill.mq.V3MessageSendException;
 import top.surqing.seckill.mq.V3RabbitPublisher;
+import top.surqing.seckill.support.RedisAutoRenewLockSupport;
 import top.surqing.seckill.vo.SeckillGoodsDetailVO;
 import top.surqing.seckill.vo.SeckillPurchaseResultVO;
 
@@ -118,11 +119,6 @@ public class RedisMqSeckillPurchaseService {
             return 'OK|' .. remainingStock
             """, String.class);
 
-    private static final DefaultRedisScript<Long> RELEASE_LOAD_LOCK_SCRIPT = new DefaultRedisScript<>("""
-            if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end
-            return 0
-            """, Long.class);
-
     private static final DefaultRedisScript<Long> RELEASE_RESERVATION_SCRIPT = new DefaultRedisScript<>("""
             local stockKey = KEYS[1]
             local userKey = KEYS[2]
@@ -182,17 +178,20 @@ public class RedisMqSeckillPurchaseService {
     private final SeckillOrderMapper seckillOrderMapper;
     private final StringRedisTemplate stringRedisTemplate;
     private final V3RabbitPublisher v3RabbitPublisher;
+    private final RedisAutoRenewLockSupport redisAutoRenewLockSupport;
 
     public RedisMqSeckillPurchaseService(SeckillGoodsMapper seckillGoodsMapper,
                                          UserSeckillRecordMapper userSeckillRecordMapper,
                                          SeckillOrderMapper seckillOrderMapper,
                                          StringRedisTemplate stringRedisTemplate,
-                                         V3RabbitPublisher v3RabbitPublisher) {
+                                         V3RabbitPublisher v3RabbitPublisher,
+                                         RedisAutoRenewLockSupport redisAutoRenewLockSupport) {
         this.seckillGoodsMapper = seckillGoodsMapper;
         this.userSeckillRecordMapper = userSeckillRecordMapper;
         this.seckillOrderMapper = seckillOrderMapper;
         this.stringRedisTemplate = stringRedisTemplate;
         this.v3RabbitPublisher = v3RabbitPublisher;
+        this.redisAutoRenewLockSupport = redisAutoRenewLockSupport;
     }
 
     @EventListener(ApplicationReadyEvent.class)
@@ -222,16 +221,14 @@ public class RedisMqSeckillPurchaseService {
     public boolean tryWarmUp(Long id) {
         validateGoodsId(id);
         String lockKey = buildWarmupLockKey(id);
-        String lockValue = UUID.randomUUID().toString();
-        if (!tryAcquireGenericLock(lockKey, lockValue, WARMUP_LOCK_TTL)) {
+        RedisAutoRenewLockSupport.RedisAutoRenewLock lock = redisAutoRenewLockSupport.tryLock(lockKey, WARMUP_LOCK_TTL);
+        if (lock == null) {
             return false;
         }
 
-        try {
+        try (lock) {
             warmUp(id);
             return true;
-        } finally {
-            releaseLoadLock(lockKey, lockValue);
         }
     }
 
@@ -500,17 +497,15 @@ public class RedisMqSeckillPurchaseService {
     }
 
     private void loadValidIdsWithLock() {
-        String lockValue = UUID.randomUUID().toString();
-        boolean locked = tryAcquireGenericLock(VALID_IDS_LOAD_LOCK_KEY, lockValue, VALID_IDS_LOAD_LOCK_TTL);
+        RedisAutoRenewLockSupport.RedisAutoRenewLock lock =
+                redisAutoRenewLockSupport.tryLock(VALID_IDS_LOAD_LOCK_KEY, VALID_IDS_LOAD_LOCK_TTL);
 
-        if (locked) {
-            try {
+        if (lock != null) {
+            try (lock) {
                 if (!isValidIdsLoaded()) {
                     loadValidIdsFromDb();
                 }
                 return;
-            } finally {
-                releaseLoadLock(VALID_IDS_LOAD_LOCK_KEY, lockValue);
             }
         }
 
@@ -608,18 +603,15 @@ public class RedisMqSeckillPurchaseService {
 
     private CachedGoods loadCachedGoodsWithMutex(Long id, boolean forceReload) {
         String lockKey = buildLoadLockKey(id);
-        String lockValue = UUID.randomUUID().toString();
-        boolean locked = tryAcquireLoadLock(lockKey, lockValue);
+        RedisAutoRenewLockSupport.RedisAutoRenewLock lock = tryAcquireLoadLock(lockKey);
 
-        if (locked) {
-            try {
+        if (lock != null) {
+            try (lock) {
                 CachedGoods cachedGoods = forceReload ? null : readCachedGoods(id);
                 if (!forceReload && cachedGoods != null) {
                     return cachedGoods;
                 }
                 return loadGoodsFromDbAndCache(id);
-            } finally {
-                releaseLoadLock(lockKey, lockValue);
             }
         }
 
@@ -665,26 +657,8 @@ public class RedisMqSeckillPurchaseService {
         return PreDeductResult.parse(result);
     }
 
-    private boolean tryAcquireLoadLock(String lockKey, String lockValue) {
-        return tryAcquireGenericLock(lockKey, lockValue, LOAD_LOCK_TTL);
-    }
-
-    private boolean tryAcquireGenericLock(String lockKey, String lockValue, Duration ttl) {
-        try {
-            Boolean locked = stringRedisTemplate.opsForValue().setIfAbsent(lockKey, lockValue, ttl);
-            return Boolean.TRUE.equals(locked);
-        } catch (RuntimeException ex) {
-            log.warn("Failed to acquire v3 Redis lock: {}", lockKey, ex);
-            return false;
-        }
-    }
-
-    private void releaseLoadLock(String lockKey, String lockValue) {
-        try {
-            stringRedisTemplate.execute(RELEASE_LOAD_LOCK_SCRIPT, List.of(lockKey), lockValue);
-        } catch (RuntimeException ex) {
-            log.warn("Failed to release v3 Redis goods load lock: {}", lockKey, ex);
-        }
+    private RedisAutoRenewLockSupport.RedisAutoRenewLock tryAcquireLoadLock(String lockKey) {
+        return redisAutoRenewLockSupport.tryLock(lockKey, LOAD_LOCK_TTL);
     }
 
     private void deleteGoodsCache(Long id) {

@@ -14,6 +14,7 @@ import top.surqing.seckill.mapper.SeckillGoodsMapper;
 import top.surqing.seckill.mapper.SeckillOrderMapper;
 import top.surqing.seckill.mapper.UserSeckillRecordMapper;
 import top.surqing.seckill.mq.V3RabbitPublisher;
+import top.surqing.seckill.support.RedisAutoRenewLockSupport;
 import top.surqing.seckill.vo.SeckillGoodsDetailVO;
 
 import java.math.BigDecimal;
@@ -47,6 +48,9 @@ class RedisMqSeckillPurchaseServiceTest {
     private V3RabbitPublisher v3RabbitPublisher;
 
     @Mock
+    private RedisAutoRenewLockSupport redisAutoRenewLockSupport;
+
+    @Mock
     private SetOperations<String, String> setOperations;
 
     private RedisMqSeckillPurchaseService redisMqSeckillPurchaseService;
@@ -58,7 +62,8 @@ class RedisMqSeckillPurchaseServiceTest {
                 userSeckillRecordMapper,
                 seckillOrderMapper,
                 stringRedisTemplate,
-                v3RabbitPublisher);
+                v3RabbitPublisher,
+                redisAutoRenewLockSupport);
     }
 
     @Test
