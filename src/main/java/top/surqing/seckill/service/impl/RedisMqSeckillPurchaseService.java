@@ -198,7 +198,7 @@ public class RedisMqSeckillPurchaseService {
     public void clearV3CacheOnStartup() {
         try {
             Set<String> keys = stringRedisTemplate.keys(ALL_KEYS_PATTERN);
-            if (keys != null && !keys.isEmpty()) {
+            if (!keys.isEmpty()) {
                 stringRedisTemplate.delete(keys);
                 log.info("Cleared {} v3 seckill Redis keys on startup", keys.size());
             }
@@ -488,8 +488,8 @@ public class RedisMqSeckillPurchaseService {
 
     private boolean isValidIdsLoaded() {
         try {
-            return Boolean.TRUE.equals(stringRedisTemplate.hasKey(VALID_IDS_LOADED_KEY))
-                    && Boolean.TRUE.equals(stringRedisTemplate.hasKey(VALID_IDS_KEY));
+            return stringRedisTemplate.hasKey(VALID_IDS_LOADED_KEY)
+                    && stringRedisTemplate.hasKey(VALID_IDS_KEY);
         } catch (RuntimeException ex) {
             log.error("Failed to check v3 valid goods id cache", ex);
             throw new BizException(ResultCode.CONFIGURATION_ERROR, HttpStatus.INTERNAL_SERVER_ERROR);
